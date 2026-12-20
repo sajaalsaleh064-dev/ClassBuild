@@ -1,0 +1,4 @@
+groq>=0.30
+python-dotenv>=1.0
+streamlit>=1.40
+pydantic>=2
