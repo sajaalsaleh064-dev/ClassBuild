@@ -50,6 +50,20 @@ class CourseOutline(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def check_unique_lesson_titles(self):
+        """ADDED (Step 10 audit): no repeated lesson title, ignoring case and spacing."""
+        seen = {}
+        for lesson in self.lessons:
+            key = " ".join(lesson.title.split()).casefold()
+            if key in seen:
+                raise ValueError(
+                    f"Lesson titles must be different: lessons {seen[key]} and "
+                    f"{lesson.lesson_number} are both called '{lesson.title}'"
+                )
+            seen[key] = lesson.lesson_number
+        return self
+
+    @model_validator(mode="after")
     def check_matches_request(self, info: ValidationInfo):
         context = info.context or {}
         expected_count = context.get("expected_lesson_count")

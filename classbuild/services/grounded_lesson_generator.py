@@ -125,6 +125,36 @@ class GroundedLessonDraft(BaseModel):
 
 
 # --------------------------------------------------------------------------- #
+# Page mentions (ADDED in Step 10; moved here from lesson_chat.py so both share it)
+# --------------------------------------------------------------------------- #
+PAGE_MENTION = re.compile(r"\b(?:pages?|pp?\.|pg\.?)\s*(\d+)", re.IGNORECASE)
+
+
+def mentioned_pages(text: str) -> set[int]:
+    """Page numbers written in a text, e.g. 'page 3', 'pp. 3' or 'p. 3'."""
+    return {int(n) for n in PAGE_MENTION.findall(text or "")}
+
+
+def uncited_page_mentions(lesson: LessonContent) -> list[str]:
+    """One problem per page the lesson text mentions but does not cite."""
+    if not lesson.is_grounded:
+        return []
+    cited = set(lesson.cited_pages)
+    parts = [lesson.introduction, lesson.summary]
+    for section in lesson.sections:
+        parts += [section.heading, section.explanation, section.example]
+    for exercise in lesson.exercises:
+        parts += [exercise.question, exercise.hint]
+    mentioned = set()
+    for part in parts:
+        mentioned |= mentioned_pages(part)
+    return [
+        f"the lesson mentions page {page}, which none of its citations comes from"
+        for page in sorted(mentioned - cited)
+    ]
+
+
+# --------------------------------------------------------------------------- #
 # Evidence helpers (also used by the lesson chat)
 # --------------------------------------------------------------------------- #
 def build_retrieval_query(outline: CourseOutline, lesson: LessonOutline) -> str:
@@ -294,7 +324,7 @@ class GroundedLessonGenerator:
 
         data = draft_to_lesson(draft, allowed, document, query)
         try:
-            return validate_lesson(
+            lesson = validate_lesson(
                 data,
                 expected_lesson_number=lesson.lesson_number,
                 expected_title=lesson.title,
@@ -308,6 +338,16 @@ class GroundedLessonGenerator:
                 "The AI's PDF-grounded lesson did not pass the citation checks. Please try again.",
                 problems,
             ) from exc
+
+        # CHANGED (Step 10): a page number in the text must be one of the cited pages.
+        problems = uncited_page_mentions(lesson)
+        if problems:
+            logger.warning("Grounded lesson mentions uncited pages: %s", "; ".join(problems))
+            raise LessonValidationError(
+                "The AI's PDF-grounded lesson mentioned PDF pages it did not cite. Please try again.",
+                problems,
+            )
+        return lesson
 
     def _request_draft(self, prompt, schema, allowed) -> GroundedLessonDraft:
         """One structured request (with its single JSON retry) plus draft validation."""

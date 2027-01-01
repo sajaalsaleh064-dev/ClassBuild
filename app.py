@@ -10,14 +10,21 @@ Stage 2 adds an optional PDF: upload and chunking, local semantic search,
 PDF-grounded lessons with page citations, and a tutor chat under every lesson.
 Text taken from the PDF is untrusted, so it is shown with st.text / st.code,
 never as Markdown or HTML.
+
+Stage 3 keeps the previous course when a new request fails, saves and loads
+courses as local JSON files (Saved Courses panel) and exports a course as
+Markdown. A loaded PDF-based course keeps its citations, but PDF features stay
+off until the PDF with the same fingerprint is uploaded again.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 
 import streamlit as st
+from pydantic import ValidationError
 
 from classbuild.course_config import (
     DEFAULT_DIFFICULTY,
@@ -37,8 +44,18 @@ from classbuild.llm import (
     MissingAPIKeyError,
     ModelNotFoundError,
     RateLimitError,
+    redact_secrets,
 )
+from classbuild.export import course_filename, course_to_markdown
 from classbuild.models import ChatMessage, CourseOutline, LessonContent, Quiz
+from classbuild.persistence import (
+    CourseStorageError,
+    CourseStore,
+    SavedCourse,
+    SourceDocument,
+    build_saved_course,
+    new_course_id,
+)
 from classbuild.rag import (
     COURSE_MATERIAL_KEY,
     DOC_KEY,
@@ -98,6 +115,15 @@ ATTEMPTS_KEY = "quiz_attempts"
 EVIDENCE_NOTICES_KEY = "evidence_notices"  # ADDED (Stage 2)
 CHATS_KEY = "lesson_chats"  # ADDED (Stage 2)
 UPLOADER_KEY = "pdf_uploader"  # ADDED (Stage 2)
+# ADDED (Step 11): saving and loading
+SAVED_ID_KEY = "saved_course_id"  # storage id (32 hex), set by the first save or a load
+SAVED_CREATED_KEY = "saved_created_at"
+SAVED_AT_KEY = "saved_updated_at"
+SAVED_HASH_KEY = "saved_content_hash"  # content_hash() at the last save / load
+SOURCE_DOC_KEY = "required_source_document"  # SourceDocument of a loaded PDF-based course
+SELECTED_LESSON_KEY = "selected_lesson"
+SAVE_FLASH_KEY = "save_flash"  # one message shown after a save or load rerun
+SAVED_SELECT_KEY = "saved_course_choice"
 
 COURSE_STATE_KEYS = (
     CONFIG_KEY,
@@ -110,6 +136,12 @@ COURSE_STATE_KEYS = (
     COURSE_MATERIAL_KEY,
     EVIDENCE_NOTICES_KEY,
     CHATS_KEY,
+    SAVED_ID_KEY,
+    SAVED_CREATED_KEY,
+    SAVED_AT_KEY,
+    SAVED_HASH_KEY,
+    SOURCE_DOC_KEY,
+    SELECTED_LESSON_KEY,
 )
 
 
@@ -133,9 +165,9 @@ def _error_message(exc: Exception, what: str) -> str:
     if isinstance(exc, GroqServerError):
         return "Groq is having server problems. Please try again later."
     if isinstance(exc, EmbeddingError):
-        return f"PDF search is unavailable: {exc}"
+        return redact_secrets(f"PDF search is unavailable: {exc}")
     if isinstance(exc, (GroqClientError, CourseGenerationError, RetrievalError)):
-        return str(exc)
+        return redact_secrets(str(exc))  # CHANGED (Step 10): never show an API key
     return f"Something went wrong while generating the {what}. Please try again."
 
 
@@ -143,7 +175,7 @@ def _show_error(exc: Exception, what: str) -> None:
     st.error(_error_message(exc, what))
     problems = getattr(exc, "problems", None)
     if isinstance(exc, ContentValidationError) and problems:
-        st.caption("Details: " + "; ".join(problems))
+        st.caption(redact_secrets("Details: " + "; ".join(problems)))
 
 
 def _state_dict(key: str) -> dict:
@@ -173,6 +205,28 @@ def _pdf_key_part() -> str:
     return fingerprint[:12] if fingerprint else "nopdf"
 
 
+_MARKDOWN_SPECIAL = re.compile(r"([\\`*_\[\]<>#|~$])")
+
+
+def plain(text) -> str:
+    """ADDED (Step 11): escape Markdown so a PDF file name is shown as plain text."""
+    return _MARKDOWN_SPECIAL.sub(r"\\\1", str(text))
+
+
+def required_source_document() -> SourceDocument | None:
+    """ADDED (Step 11): for a loaded PDF-based course, the PDF its lessons came from."""
+    return st.session_state.get(SOURCE_DOC_KEY)
+
+
+def pdf_features_allowed() -> bool:
+    """ADDED (Step 11): a PDF is loaded and, for a loaded PDF-based course, it is the same PDF."""
+    document = st.session_state.get(DOC_KEY)
+    if document is None:
+        return False
+    required = required_source_document()
+    return required is None or document.fingerprint == required.fingerprint
+
+
 # --------------------------------------------------------------------------- #
 # Header and sidebar
 # --------------------------------------------------------------------------- #
@@ -200,10 +254,12 @@ def render_sidebar() -> None:
             "- PDF-grounded lessons with page citations\n"
             "- A tutor chat under every lesson"
         )
-        st.subheader("Coming soon")
-        st.markdown("- Saving and exporting courses\n- Progress tracking")
+        st.markdown(
+            "- Saving, loading and Markdown export of courses\n"
+            "- Offline evaluation and a final project check"
+        )
         st.subheader("Current step")
-        st.info("Stage 2 (Steps 6–9): PDF, search, grounded lessons and tutor chat")
+        st.info("Stage 3 (Steps 10–12): reliability, saving and final checks")
 
 
 # --------------------------------------------------------------------------- #
@@ -236,7 +292,7 @@ def render_learning_materials() -> None:
 
 
 def render_document_summary(document: ProcessedDocument) -> None:
-    st.caption(f"Loaded: {document.source_filename}")
+    st.caption(f"Loaded: {plain(document.source_filename)}")
     col1, col2, col3 = st.columns(3)
     col1.metric("Pages", document.page_count)
     col2.metric("Words", document.word_count)
@@ -295,10 +351,10 @@ def render_course_material_note() -> None:
     if document is None:
         return
     if material_for_course(st.session_state) is not None:
-        st.caption(f"📄 This course was generated while {document.source_filename} was loaded.")
-    else:
+        st.caption(f"📄 This course was generated while {plain(document.source_filename)} was loaded.")
+    elif required_source_document() is None:
         st.caption(
-            f"📄 {document.source_filename} was loaded after this course was generated. "
+            f"📄 {plain(document.source_filename)} was loaded after this course was generated. "
             "You can still use it as a reference for new lessons."
         )
 
@@ -326,15 +382,12 @@ def render_form() -> None:
     if not submitted:
         return
 
-    # A new request always starts from a clean slate.
-    for key in COURSE_STATE_KEYS:
-        st.session_state.pop(key, None)
-
     try:
         config = validate_course_config(topic, difficulty, lesson_count)
     except CourseConfigError as exc:
         for error in exc.errors:
             st.error(error)
+        keep_previous_course_notice()
         return
 
     try:
@@ -343,22 +396,50 @@ def render_form() -> None:
     except (GroqClientError, CourseGenerationError) as exc:
         logger.warning("Outline generation failed: %s", type(exc).__name__)
         _show_error(exc, "course outline")
+        keep_previous_course_notice()
         return
     except Exception:  # last guard: never crash the screen
         logger.exception("Unexpected error while generating the outline")
         st.error(_error_message(Exception(), "course outline"))
+        keep_previous_course_notice()
         return
 
+    # CHANGED (Step 10): the old course is cleared only now, after the new
+    # outline was generated and validated, so a failure never empties the screen.
+    for key in COURSE_STATE_KEYS:
+        st.session_state.pop(key, None)
     st.session_state[CONFIG_KEY] = config.to_dict()
     st.session_state[OUTLINE_KEY] = outline
     st.session_state[COURSE_ID_KEY] = uuid.uuid4().hex[:8]
     attach_material_to_course(st.session_state)
 
 
+def keep_previous_course_notice() -> None:
+    """ADDED (Step 10): say that the course still shown is the previous one."""
+    outline = st.session_state.get(OUTLINE_KEY)
+    if outline is not None:
+        st.info(
+            f"Your previous course \"{outline.title}\" is still shown below. "
+            "Nothing was changed."
+        )
+
+
 def render_pdf_reference_option() -> ProcessedDocument | None:
     """Checkbox, off by default. Returns the document to ground new lessons in, or None."""
     document = st.session_state.get(DOC_KEY)
+    required = required_source_document()
     if document is None:
+        if required is not None:
+            st.caption(
+                f"📄 This saved course is based on {plain(required.filename)}. Upload that PDF "
+                "again to generate new PDF-based lessons or ask the PDF."
+            )
+        return None
+    if not pdf_features_allowed():
+        st.warning(
+            f"📄 This saved course is based on {plain(required.filename)}, but the uploaded PDF is "
+            "a different file. Upload the original PDF to use PDF features for this course."
+        )
         return None
     use_pdf = st.checkbox(
         "Use Uploaded PDF as Reference",
@@ -370,7 +451,13 @@ def render_pdf_reference_option() -> ProcessedDocument | None:
 
 
 def drop_stale_grounded_lessons() -> None:
-    """Remove grounded lessons (and their quiz data) whose PDF is no longer loaded."""
+    """Remove grounded lessons (and their quiz data) whose PDF is no longer loaded.
+
+    CHANGED (Step 11): does nothing for a loaded course, whose grounded lessons
+    are saved content.
+    """
+    if required_source_document() is not None:
+        return
     removed = remove_stale_grounded_lessons(
         get_lesson_cache(),
         current_pdf_fingerprint(),
@@ -417,13 +504,15 @@ def render_outline() -> None:
     st.markdown("**Course objectives**")
     st.markdown("\n".join(f"- {o}" for o in outline.learning_objectives))
     render_course_material_note()
-    document = render_pdf_reference_option()
-
     course_id = _course_id()
     lessons = get_lesson_cache()
+    render_markdown_download(outline, lessons)
+    document = render_pdf_reference_option()
+
+    selected = st.session_state.get(SELECTED_LESSON_KEY)
     for lesson in outline.lessons:
         number = lesson.lesson_number
-        with st.expander(f"Lesson {number}: {lesson.title}", expanded=number in lessons):
+        with st.expander(f"Lesson {number}: {lesson.title}", expanded=number == selected):
             st.write(lesson.description)
             st.markdown("\n".join(f"- {o}" for o in lesson.learning_objectives))
             if number in lessons:
@@ -446,6 +535,19 @@ def render_outline() -> None:
                     document is not None and current_evidence_notice(number)
                 ):
                     st.rerun()
+
+
+def render_markdown_download(outline: CourseOutline, lessons: dict) -> None:
+    """ADDED (Step 11): download the course as Markdown (no Groq call)."""
+    config = st.session_state.get(CONFIG_KEY) or {}
+    markdown = course_to_markdown(outline, config.get("topic"), lessons, _state_dict(QUIZZES_KEY))
+    st.download_button(
+        "Download Course as Markdown",
+        data=markdown,
+        file_name=course_filename(outline.title),
+        mime="text/markdown",
+        key=f"download_md_{_course_id()}",
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -497,6 +599,7 @@ def generate_lesson_content(lesson_number: int, document: ProcessedDocument | No
 
     lessons[lesson_number] = content
     notices.pop(lesson_number, None)
+    st.session_state[SELECTED_LESSON_KEY] = lesson_number
     return True
 
 
@@ -506,9 +609,13 @@ def render_lesson_content(content: LessonContent) -> None:
     if content.is_grounded:
         pages = {s.chunk_id: s.page_number for s in content.grounding.sources}
         st.info(
-            f"📄 Based on {content.grounding.source_filename} · cited page(s): "
+            f"📄 Based on {plain(content.grounding.source_filename)} · cited page(s): "
             + ", ".join(str(p) for p in content.cited_pages)
         )
+        if current_pdf_fingerprint() != content.grounding.document_fingerprint:
+            st.caption(
+                "The PDF of this lesson is not loaded: its citations are shown as saved history."
+            )
     st.write(content.introduction)
     for section in content.sections:
         st.markdown(f"#### {section.heading}")
@@ -600,6 +707,7 @@ def generate_quiz(lesson_number: int) -> bool:
         return False
 
     quizzes[lesson_number] = quiz
+    st.session_state[SELECTED_LESSON_KEY] = lesson_number
     return True
 
 
@@ -672,7 +780,7 @@ def render_lesson_chat(outline: CourseOutline, lesson_number: int, content: Less
     course_id = _course_id()
     document = st.session_state.get(DOC_KEY)
     use_pdf = False
-    if document is not None:
+    if document is not None and pdf_features_allowed():  # CHANGED (Step 11)
         use_pdf = st.toggle(
             "Answer from the uploaded PDF",
             value=False,
@@ -735,6 +843,7 @@ def answer_question(outline, lesson_number, content, question, history, key, doc
         return False
 
     append_exchange(_state_dict(CHATS_KEY), key, reply.question, reply.answer)
+    st.session_state[SELECTED_LESSON_KEY] = lesson_number
     return True
 
 
@@ -755,7 +864,7 @@ def render_answer_body(message: ChatMessage) -> None:
         st.caption(
             "Sources: "
             + "; ".join(
-                f"page {s.page_number} ({s.chunk_id}, {s.source_filename})" for s in message.sources
+                f"page {s.page_number} ({s.chunk_id}, {plain(s.source_filename)})" for s in message.sources
             )
         )
     else:
@@ -765,15 +874,178 @@ def render_answer_body(message: ChatMessage) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Saved courses (ADDED in Step 11)
+# --------------------------------------------------------------------------- #
+def current_saved_course(course_id: str) -> SavedCourse:
+    """A validated SavedCourse built from session state (raises ValidationError)."""
+    config = st.session_state.get(CONFIG_KEY) or {}
+    outline = st.session_state[OUTLINE_KEY]
+    return build_saved_course(
+        course_id=course_id,
+        topic=config.get("topic") or outline.title,
+        outline=outline,
+        lessons=get_lesson_cache(),
+        quizzes=_state_dict(QUIZZES_KEY),
+        created_at=st.session_state.get(SAVED_CREATED_KEY),
+        selected_lesson=st.session_state.get(SELECTED_LESSON_KEY),
+    )
+
+
+def has_unsaved_changes() -> bool:
+    saved_id = st.session_state.get(SAVED_ID_KEY)
+    if saved_id is None or st.session_state.get(OUTLINE_KEY) is None:
+        return st.session_state.get(OUTLINE_KEY) is not None
+    try:
+        return current_saved_course(saved_id).content_hash() != st.session_state.get(SAVED_HASH_KEY)
+    except ValidationError:
+        return True
+
+
+def save_current_course(store: CourseStore) -> bool:
+    """Save or update. Each failure has its own message and leaves state unchanged."""
+    course_id = st.session_state.get(SAVED_ID_KEY) or new_course_id()
+    try:
+        course = current_saved_course(course_id)
+        store.save(course)
+    except ValidationError:
+        logger.warning("Current course failed saved-course validation")
+        st.error("This course could not be saved because its content is not consistent. Please try again.")
+        return False
+    except CourseStorageError as exc:
+        st.error(str(exc))
+        return False
+    except OSError as exc:
+        logger.warning("Saving failed: %s", type(exc).__name__)
+        st.error("The course could not be written to the save folder. Check that the folder is writable.")
+        return False
+
+    updating = SAVED_ID_KEY in st.session_state
+    st.session_state[SAVED_ID_KEY] = course.course_id
+    st.session_state[SAVED_CREATED_KEY] = course.created_at
+    st.session_state[SAVED_AT_KEY] = course.updated_at
+    st.session_state[SAVED_HASH_KEY] = course.content_hash()
+    st.session_state[SAVE_FLASH_KEY] = "Saved course updated." if updating else "Course saved."
+    return True
+
+
+def restore_saved_course(course: SavedCourse) -> None:
+    """Replace the course on screen with a saved one, without any Groq call.
+
+    A new session course id means no old chat, quiz answer or widget state can
+    match it.
+    """
+    old_id = st.session_state.get(COURSE_ID_KEY)
+    for key in COURSE_STATE_KEYS:
+        st.session_state.pop(key, None)
+    if old_id:
+        for key in list(st.session_state.keys()):
+            if isinstance(key, str) and f"_{old_id}_" in key:
+                del st.session_state[key]
+
+    st.session_state[CONFIG_KEY] = {
+        "topic": course.topic,
+        "difficulty": course.difficulty,
+        "lesson_count": len(course.outline.lessons),
+    }
+    st.session_state[OUTLINE_KEY] = course.outline
+    st.session_state[LESSONS_KEY] = course.lessons_by_number()
+    st.session_state[QUIZZES_KEY] = course.quizzes_by_number()
+    st.session_state[COURSE_ID_KEY] = uuid.uuid4().hex[:8]
+    st.session_state[SAVED_ID_KEY] = course.course_id
+    st.session_state[SAVED_CREATED_KEY] = course.created_at
+    st.session_state[SAVED_AT_KEY] = course.updated_at
+    st.session_state[SAVED_HASH_KEY] = course.content_hash()
+    st.session_state[SOURCE_DOC_KEY] = course.source_document
+    st.session_state[COURSE_MATERIAL_KEY] = (
+        course.source_document.fingerprint if course.source_document else None
+    )
+    if course.selected_lesson is not None:
+        st.session_state[SELECTED_LESSON_KEY] = course.selected_lesson
+
+
+def _summary_label(summary) -> str:
+    when = summary.updated_at.astimezone().strftime("%Y-%m-%d %H:%M")
+    parts = [
+        summary.title,
+        summary.difficulty,
+        f"{summary.generated_lessons}/{summary.lesson_count} lessons",
+        f"{summary.quiz_count} quiz(zes)",
+    ]
+    if summary.pdf_based:
+        parts.append("PDF-based")
+    parts.append(f"updated {when}")
+    parts.append(f"id {summary.course_id[:6]}")
+    return " · ".join(parts)
+
+
+def render_saved_courses(store: CourseStore | None = None) -> None:
+    store = store or CourseStore()
+    st.subheader("💾 Saved courses")
+    flash = st.session_state.pop(SAVE_FLASH_KEY, None)
+    if flash:
+        st.success(flash)
+
+    if st.session_state.get(OUTLINE_KEY) is not None:
+        saved_id = st.session_state.get(SAVED_ID_KEY)
+        if saved_id is None:
+            label = "Save Course"
+        else:
+            label = "Update Saved Course"
+            if has_unsaved_changes():
+                st.caption("You have unsaved changes.")
+            else:
+                st.caption("All changes are saved.")
+        if st.button(label, key=f"save_course_{_course_id()}"):
+            if save_current_course(store):
+                st.rerun()
+
+    try:
+        listing = store.list_courses()
+    except OSError:
+        st.error("The save folder could not be read.")
+        return
+    for problem in listing.problems:
+        st.warning(f"A saved file could not be read and was skipped: {problem}")
+    if not listing.courses:
+        st.caption("No saved courses yet.")
+        return
+
+    summaries = {summary.course_id: summary for summary in listing.courses}
+    choice = st.selectbox(
+        "Saved courses",
+        options=list(summaries),
+        format_func=lambda cid: _summary_label(summaries[cid]),
+        key=SAVED_SELECT_KEY,
+    )
+    if st.button("Load Selected Course", key="load_saved_course") and choice:
+        try:
+            course = store.load(choice)
+        except CourseStorageError as exc:
+            st.error(str(exc))
+            return
+        except OSError:
+            st.error("This saved course could not be read.")
+            return
+        restore_saved_course(course)
+        st.session_state[SAVE_FLASH_KEY] = f"Loaded \"{course.title}\"."
+        st.rerun()
+
+
+# --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
 def main() -> None:
     st.set_page_config(page_title="Mini ClassBuild", page_icon="🎓", layout="centered")
     render_sidebar()
     render_header()
+    # CHANGED (Step 11): the panel is filled after render_outline(), so it sees
+    # lessons and quizzes generated in the same rerun.
+    saved_panel = st.container()
     render_learning_materials()
     render_form()
     render_outline()
+    with saved_panel:
+        render_saved_courses()
 
 
 if __name__ == "__main__":

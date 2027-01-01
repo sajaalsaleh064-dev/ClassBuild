@@ -4,6 +4,9 @@ The generators are replaced by fakes, so these tests check the screen and the
 session-state behaviour, not the AI.
 """
 
+import json
+import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -21,6 +24,7 @@ from tests.embedding_fakes import FakeEncoder
 from tests.fixtures import QUIZ_CORRECT_ANSWERS, valid_lesson, valid_outline, valid_quiz
 from tests.grounding_fixtures import FakeChatClient, grounded_draft, grounded_outline_data
 from tests.pdf_fixtures import make_pdf, python_pdf
+from classbuild.persistence import CourseStore
 
 APP_PATH = str(Path(__file__).resolve().parent.parent / "app.py")
 TIMEOUT = 30
@@ -78,6 +82,13 @@ class AppTestBase(unittest.TestCase):
             patcher = mock.patch(target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+        # ADDED (Stage 3): every app test saves into its own temporary folder.
+        self.save_dir = tempfile.mkdtemp(prefix="classbuild-saves-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.save_dir, ignore_errors=True))
+        patcher = mock.patch.dict(os.environ, {"MINICLASSBUILD_SAVE_DIR": self.save_dir})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     # ---- helpers --------------------------------------------------------- #
     def start(self):
@@ -174,17 +185,31 @@ class AppTests(AppTestBase):
         self.assertEqual(len(self.lesson_expanders(at)), 4)
         self.assertIn("Python Basics", [h.value for h in at.header])
 
-    def test_failure_clears_stale_outline(self):
+    def test_failure_keeps_previous_course(self):
+        # CHANGED (Step 10): a failed new request keeps the previous valid course.
         at = self.start()
         self.submit(at)
-        self.assertIn("course_outline", at.session_state)
+        self.lesson_button(at).click()
+        at.run()
+        previous = at.session_state["course_outline"]
         self.outline_mock.side_effect = StructuredGenerationError(
             "The AI couldn't produce a valid course outline after 2 attempts."
         )
         self.submit(at, topic="Another topic")
-        self.assertNotIn("course_outline", at.session_state)
-        self.assertEqual(len(self.lesson_expanders(at)), 0)
         self.assertTrue(at.error)
+        self.assertIs(at.session_state["course_outline"], previous)
+        self.assertEqual(len(self.lesson_expanders(at)), 3)
+        self.assertIn(1, at.session_state["lesson_contents"])
+        self.assertIn('previous course "Python Basics" is still shown', self.all_text(at))
+
+    def test_invalid_topic_keeps_previous_course(self):
+        at = self.start()
+        self.submit(at)
+        previous = at.session_state["course_outline"]
+        self.submit(at, topic="  ")
+        self.assertTrue(at.error)
+        self.assertIs(at.session_state["course_outline"], previous)
+        self.assertEqual(self.outline_mock.call_count, 1)
 
     def test_lessons_generated_individually_and_cached(self):
         at = self.start()
@@ -599,6 +624,158 @@ class LessonChatAppTests(AppTestBase):
         self.ask(at, "Question?")
         self.submit(at, topic="New topic", lessons=2)
         self.assertEqual(len(self.chats(at)), 0)
+
+
+# --------------------------------------------------------------------------- #
+# ADDED (Stage 3): Saved Courses panel and Markdown download
+# --------------------------------------------------------------------------- #
+class SaveLoadAppTests(AppTestBase):
+    def saved_files(self):
+        return sorted(Path(self.save_dir).glob("course-*.json"))
+
+    def save(self, at, label=None):
+        label = label or next(b.label for b in at.button if b.label in ("Save Course", "Update Saved Course"))
+        self.button(at, label).click()
+        at.run()
+        self.assertFalse(at.exception, at.exception)
+        return at
+
+    def load(self, at, course_id=None):
+        if course_id is not None:
+            self.by_label(at.selectbox, "Saved courses").set_value(course_id)
+        self.button(at, "Load Selected Course").click()
+        at.run()
+        self.assertFalse(at.exception, at.exception)
+        return at
+
+    def test_save_update_and_reopen_without_groq(self):
+        at = self.start()
+        self.submit(at)
+        self.lesson_button(at).click()
+        at.run()
+        self.button(at, "Generate Quiz").click()
+        at.run()
+        self.save(at, "Save Course")
+        self.assertIn("Course saved.", self.all_text(at))
+        self.assertEqual(len(self.saved_files()), 1)
+        self.assertIn("All changes are saved.", self.all_text(at))
+
+        self.lesson_button(at).click()  # lesson 2
+        at.run()
+        self.assertIn("You have unsaved changes.", self.all_text(at))
+        self.save(at, "Update Saved Course")
+        self.assertIn("Saved course updated.", self.all_text(at))
+        files = self.saved_files()
+        self.assertEqual(len(files), 1)
+        data = json.loads(files[0].read_text(encoding="utf-8"))
+        self.assertEqual([l["lesson_number"] for l in data["lessons"]], [1, 2])
+        self.assertEqual(len(data["quizzes"]), 1)
+
+        calls = (self.outline_mock.call_count, self.lesson_mock.call_count, self.quiz_mock.call_count)
+        fresh = self.start()  # a new browser session = a restarted app
+        self.load(fresh)
+        self.assertEqual(set(fresh.session_state["lesson_contents"]), {1, 2})
+        self.assertEqual(set(fresh.session_state["quizzes"]), {1})
+        self.assertEqual(fresh.session_state["course_outline"], at.session_state["course_outline"])
+        self.assertEqual(fresh.session_state["lesson_contents"][1], at.session_state["lesson_contents"][1])
+        self.assertEqual(
+            (self.outline_mock.call_count, self.lesson_mock.call_count, self.quiz_mock.call_count), calls
+        )
+        self.assertEqual(self.groq.calls, [])
+
+    def test_loading_resets_quiz_answers_and_chats(self):
+        at = self.start()
+        self.submit(at)
+        self.open_quiz(at)
+        self.save(at, "Save Course")
+        self.answer(at, QUIZ_CORRECT_ANSWERS)
+        self.groq.responses.append("An answer.")
+        at.chat_input[0].set_value("A question?")
+        at.run()
+        old_id = at.session_state["course_id"]
+        self.assertTrue(at.session_state["quiz_results"])
+        self.assertTrue(at.session_state["lesson_chats"])
+
+        self.load(at)
+        self.assertNotEqual(at.session_state["course_id"], old_id)
+        self.assertEqual(len(at.session_state["quiz_results"]) if "quiz_results" in at.session_state else 0, 0)
+        self.assertEqual(len(at.session_state["lesson_chats"]) if "lesson_chats" in at.session_state else 0, 0)
+        self.assertEqual(len(at.chat_message), 0)
+        radios = self.quiz_radios(at)
+        self.assertEqual(len(radios), 5)
+        self.assertTrue(all(r.value is None for r in radios))
+
+    def test_identical_titles_are_separate_saves(self):
+        at = self.start()
+        self.submit(at)
+        self.save(at, "Save Course")
+        self.submit(at)  # same title "Python Basics"
+        self.save(at, "Save Course")
+        self.assertEqual(len(self.saved_files()), 2)
+        self.assertEqual(len(self.by_label(at.selectbox, "Saved courses").options), 2)
+
+    def test_loaded_pdf_course_needs_the_same_pdf(self):
+        self.outline_mock.side_effect = fake_grounded_course
+        at = self.start()
+        self.upload(at)
+        self.submit(at, lessons=2)
+        self.by_label(at.checkbox, "Use Uploaded PDF as Reference").check()
+        at.run()
+        self.groq.responses.append(grounded_draft([["p1-c1"], ["p1-c1"]]))
+        self.lesson_button(at, 0).click()
+        at.run()
+        self.save(at, "Save Course")
+
+        fresh = self.start()
+        self.load(fresh)
+        self.assertTrue(fresh.session_state["lesson_contents"][1].is_grounded)
+        text = self.all_text(fresh)
+        self.assertIn("Sources: p1-c1 (p. 1)", text)
+        self.assertIn("shown as saved history", text)
+        self.assertIn("Upload that PDF again", text)
+        self.assertFalse([c for c in fresh.checkbox if c.label == "Use Uploaded PDF as Reference"])
+
+        # A different file with the same name does not unlock PDF features.
+        self.upload(fresh, "python.pdf", make_pdf(["A different document about cooking."]))
+        self.assertIn("uploaded PDF is a different file", self.all_text(fresh))
+        self.assertFalse([c for c in fresh.checkbox if c.label == "Use Uploaded PDF as Reference"])
+        self.assertFalse([t for t in fresh.toggle if t.label == "Answer from the uploaded PDF"])
+        self.assertIn(1, fresh.session_state["lesson_contents"])  # saved lesson kept
+
+        # The original PDF unlocks them again.
+        self.upload(fresh, "python.pdf", python_pdf())
+        self.assertTrue([c for c in fresh.checkbox if c.label == "Use Uploaded PDF as Reference"])
+        self.assertTrue([t for t in fresh.toggle if t.label == "Answer from the uploaded PDF"])
+
+    def test_damaged_file_is_reported(self):
+        at = self.start()
+        self.submit(at)
+        self.save(at, "Save Course")
+        (Path(self.save_dir) / ("course-" + "0" * 32 + ".json")).write_text("{ broken", encoding="utf-8")
+        at.run()
+        self.assertFalse(at.exception)
+        self.assertTrue(any("damaged" in w.value for w in at.warning))
+        self.assertEqual(len(self.by_label(at.selectbox, "Saved courses").options), 1)
+
+    def test_failed_save_is_reported_and_state_unchanged(self):
+        at = self.start()
+        self.submit(at)
+        with mock.patch.object(CourseStore, "save", side_effect=OSError("disk full")):
+            self.save(at, "Save Course")
+        self.assertTrue(at.error)
+        self.assertIn("could not be written", at.error[0].value)
+        self.assertNotIn("saved_course_id", at.session_state)
+        self.assertEqual(self.saved_files(), [])
+        self.assertTrue([b for b in at.button if b.label == "Save Course"])
+
+    def test_markdown_download_offered(self):
+        at = self.start()
+        self.submit(at)
+        self.lesson_button(at).click()
+        at.run()
+        buttons = [b for b in at.get("download_button") if b.proto.label == "Download Course as Markdown"]
+        self.assertEqual(len(buttons), 1)
+        self.assertEqual(self.groq.calls, [])
 
 
 if __name__ == "__main__":

@@ -12,7 +12,6 @@ never drops out of context.
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, ValidationError, ValidationInfo, model_validator
@@ -25,7 +24,9 @@ from classbuild.rag.embeddings import EmbeddingService
 from classbuild.rag.retriever import DEFAULT_TOP_K, search
 from classbuild.services.grounded_lesson_generator import (
     MIN_PASSAGE_SIMILARITY,
+    PAGE_MENTION,  # noqa: F401  (re-exported)
     format_reference_passages,
+    mentioned_pages,
     select_evidence,
     to_source_reference,
 )
@@ -201,12 +202,8 @@ def pdf_answer_schema(allowed_ids) -> dict:
     return schema
 
 
-_PAGE_MENTION = re.compile(r"\b(?:pages?|pp?\.|pg\.?)\s*(\d+)", re.IGNORECASE)
-
-
-def mentioned_pages(text: str) -> set[int]:
-    """Page numbers written in the answer, e.g. 'page 2' or 'p. 3'."""
-    return {int(n) for n in _PAGE_MENTION.findall(text or "")}
+# CHANGED (Step 10): PAGE_MENTION and mentioned_pages() are imported from
+# grounded_lesson_generator.py (re-exported here, behaviour unchanged).
 
 
 def readable_citations(text: str, sources) -> str:

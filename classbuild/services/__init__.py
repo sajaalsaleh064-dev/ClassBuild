@@ -18,6 +18,8 @@ from classbuild.services.grounded_lesson_generator import (
     MIN_PASSAGE_SIMILARITY,
     GroundedLessonGenerator,
     InsufficientEvidenceError,
+    mentioned_pages,
+    uncited_page_mentions,
 )
 from classbuild.services.lesson_chat import (
     INSUFFICIENT_EVIDENCE_MESSAGE,
@@ -72,6 +74,8 @@ __all__ = [
     "StructuredGenerationError",
     "MIN_PASSAGE_SIMILARITY",
     "GroundedLessonGenerator",
+    "mentioned_pages",
+    "uncited_page_mentions",
     "InsufficientEvidenceError",
     "INSUFFICIENT_EVIDENCE_MESSAGE",
     "LessonChatService",

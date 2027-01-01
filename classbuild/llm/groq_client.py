@@ -8,6 +8,7 @@ project's own error classes.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 
 import groq
@@ -33,6 +34,17 @@ STRICT_SCHEMA_MODELS = frozenset({"openai/gpt-oss-20b", "openai/gpt-oss-120b"})
 REASONING_MODELS = frozenset({"openai/gpt-oss-20b", "openai/gpt-oss-120b"})
 
 
+# ADDED (Step 10): anything that looks like a Groq API key.
+_SECRET_PATTERN = re.compile(r"gsk_[A-Za-z0-9_\-]+")
+
+
+def redact_secrets(text) -> str:
+    """Replace anything that looks like a Groq key (gsk_...) with [redacted]."""
+    if text is None:
+        return ""
+    return _SECRET_PATTERN.sub("[redacted]", str(text))
+
+
 @dataclass(frozen=True)
 class ChatText:
     """A multi-turn reply. finish_reason is "length" when the token limit cut it."""
@@ -44,7 +56,7 @@ class ChatText:
 class GroqClient:
     """Sends prompts to Groq and returns the result."""
 
-    def __init__(self, api_key=None, model=None, timeout_seconds=None):
+    def __init__(self, api_key=None, model=None, timeout_seconds=None, max_retries=None):
         settings = get_settings()
         key = (api_key if api_key is not None else settings.groq_api_key) or ""
         key = key.strip()
@@ -55,8 +67,13 @@ class GroqClient:
 
         self.model = (model or settings.groq_model).strip()
         self.timeout_seconds = timeout_seconds or settings.request_timeout_seconds
+        # CHANGED (Step 10): the SDK's own retries (timeouts, connection errors,
+        # 408/409/429/5xx) are bounded by GROQ_MAX_RETRIES.
+        self.max_retries = settings.max_retries if max_retries is None else max_retries
         # The key goes to the SDK only. It is never stored on self or printed.
-        self._client = groq.Groq(api_key=key, timeout=self.timeout_seconds)
+        self._client = groq.Groq(
+            api_key=key, timeout=self.timeout_seconds, max_retries=self.max_retries
+        )
 
     # ------------------------------------------------------------------ #
     # Public API
@@ -252,5 +269,5 @@ class GroqClient:
     def _error_detail(self, exc):
         body = self._error_body(exc)
         if isinstance(body, dict) and body.get("message"):
-            return str(body["message"])
+            return redact_secrets(body["message"])  # CHANGED (Step 10)
         return None
