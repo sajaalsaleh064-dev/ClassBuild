@@ -33,14 +33,34 @@ DEFAULT_OUTPUT_DIR = ROOT / "evaluation_results"
 
 @contextmanager
 def block_network():
-    """Any attempt to open a network connection fails immediately."""
+    """Any attempt to open a network connection fails immediately.
 
-    def refuse(*args, **kwargs):
+    Loopback (127.0.0.1 / ::1) stays allowed: on Windows, socket.socketpair()
+    connects to 127.0.0.1, and asyncio needs it to start an event loop (which
+    Streamlit's AppTest does). Loopback never leaves the machine.
+    """
+    real_connect, real_create_connection = socket.socket.connect, socket.create_connection
+    loopback = {"127.0.0.1", "::1", "localhost"}
+
+    def is_loopback(address) -> bool:
+        return isinstance(address, tuple) and bool(address) and address[0] in loopback
+
+    def refuse():
         raise OSError("Network access is blocked during the offline evaluation.")
 
-    saved = (socket.socket.connect, socket.create_connection)
-    socket.socket.connect = refuse
-    socket.create_connection = refuse
+    def guarded_connect(sock, address):
+        if not is_loopback(address):
+            refuse()
+        return real_connect(sock, address)
+
+    def guarded_create_connection(address, *args, **kwargs):
+        if not is_loopback(address):
+            refuse()
+        return real_create_connection(address, *args, **kwargs)
+
+    saved = (real_connect, real_create_connection)
+    socket.socket.connect = guarded_connect
+    socket.create_connection = guarded_create_connection
     try:
         yield
     finally:
