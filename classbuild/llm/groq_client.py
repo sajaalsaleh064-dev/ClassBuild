@@ -8,6 +8,7 @@ project's own error classes.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 
 import groq
 
@@ -30,6 +31,14 @@ STRICT_SCHEMA_MODELS = frozenset({"openai/gpt-oss-20b", "openai/gpt-oss-120b"})
 
 # Models that accept the reasoning_effort parameter.
 REASONING_MODELS = frozenset({"openai/gpt-oss-20b", "openai/gpt-oss-120b"})
+
+
+@dataclass(frozen=True)
+class ChatText:
+    """A multi-turn reply. finish_reason is "length" when the token limit cut it."""
+
+    text: str
+    finish_reason: str | None = None
 
 
 class GroqClient:
@@ -59,6 +68,36 @@ class GroqClient:
         response = self._chat([{"role": "user", "content": prompt}])
         return self._extract_text(response)
 
+    def chat(self, messages, max_completion_tokens=None, reasoning_effort=None) -> ChatText:
+        """Multi-turn text generation from a list of {"role", "content"} messages.
+
+        The last message must be a non-empty user message.
+        """
+        if not isinstance(messages, (list, tuple)) or not messages:
+            raise ValueError("messages must be a non-empty list")
+        for message in messages:
+            if (
+                not isinstance(message, dict)
+                or message.get("role") not in ("system", "user", "assistant")
+                or not isinstance(message.get("content"), str)
+            ):
+                raise ValueError("every message needs a valid role and text content")
+        last = messages[-1]
+        if last["role"] != "user" or not last["content"].strip():
+            raise ValueError("the last message must be a non-empty user message")
+
+        extra = {}
+        if max_completion_tokens is not None:
+            extra["max_completion_tokens"] = max_completion_tokens
+        if reasoning_effort is not None and self.model in REASONING_MODELS:
+            extra["reasoning_effort"] = reasoning_effort
+
+        response = self._chat([dict(m) for m in messages], **extra)
+        choice = response.choices[0] if response.choices else None
+        finish_reason = getattr(choice, "finish_reason", None)
+        text = self._extract_text(response)
+        return ChatText(text=text, finish_reason=finish_reason)
+
     def supports_strict_schema(self) -> bool:
         return self.model in STRICT_SCHEMA_MODELS
 
@@ -70,8 +109,13 @@ class GroqClient:
         system_prompt: str | None = None,
         max_completion_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        history=None,
     ):
-        """Structured generation. Returns decoded (still unvalidated) JSON."""
+        """Structured generation. Returns decoded (still unvalidated) JSON.
+
+        history: optional earlier chat turns, placed between the system prompt
+        and the new user message.
+        """
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("The prompt must not be empty.")
 
@@ -95,10 +139,10 @@ class GroqClient:
         if reasoning_effort is not None and self.model in REASONING_MODELS:
             extra["reasoning_effort"] = reasoning_effort
 
-        messages = [
-            {"role": "system", "content": system_text},
-            {"role": "user", "content": prompt},
-        ]
+        messages = [{"role": "system", "content": system_text}]
+        for turn in history or ():
+            messages.append({"role": turn["role"], "content": turn["content"]})
+        messages.append({"role": "user", "content": prompt})
         response = self._chat(messages, response_format=response_format, **extra)
 
         choice = response.choices[0] if response.choices else None

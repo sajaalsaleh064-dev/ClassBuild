@@ -97,23 +97,25 @@ def request_structured_json(
     logger: logging.Logger,
     what: str,
     advice: str = "Please try again.",
+    history=None,
 ):
     """Ask for JSON; retry once (with system_prompts[1]) only on InvalidJSONError.
 
     Any other error (auth, rate limit, network...) is raised immediately.
+    When history (earlier chat turns) is given it is sent on both attempts.
     """
     model = getattr(client, "model", "unknown-model")
     for attempt in range(1, MAX_ATTEMPTS + 1):
         system_prompt = system_prompts[min(attempt - 1, len(system_prompts) - 1)]
+        kwargs = {
+            "system_prompt": system_prompt,
+            "max_completion_tokens": max_completion_tokens,
+            "reasoning_effort": reasoning_effort,
+        }
+        if history is not None:
+            kwargs["history"] = list(history)
         try:
-            return client.generate_json(
-                prompt,
-                schema,
-                schema_name,
-                system_prompt=system_prompt,
-                max_completion_tokens=max_completion_tokens,
-                reasoning_effort=reasoning_effort,
-            )
+            return client.generate_json(prompt, schema, schema_name, **kwargs)
         except InvalidJSONError as exc:
             _log_structured_failure(logger, model, attempt, exc)
 

@@ -13,10 +13,11 @@ from classbuild.llm.exceptions import (
     ModelNotFoundError,
     RateLimitError,
 )
-from classbuild.llm.groq_client import GroqClient
+from classbuild.llm.groq_client import ChatText, GroqClient
 
 __all__ = [
     "GroqClient",
+    "ChatText",
     "GroqClientError",
     "MissingAPIKeyError",
     "AuthenticationError",

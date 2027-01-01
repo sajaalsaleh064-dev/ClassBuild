@@ -1,0 +1,3 @@
+[server]
+# Reject uploads larger than 10 MB (rag/pdf_processor.py enforces the same limit).
+maxUploadSize = 10

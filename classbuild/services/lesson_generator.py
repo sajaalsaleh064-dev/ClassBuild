@@ -87,9 +87,26 @@ def build_lesson_prompt(outline: CourseOutline, lesson: LessonOutline) -> str:
     )
 
 
+def _without_source_fields(schema: dict) -> dict:
+    """Remove grounding and source_ids (and their definitions) from the schema.
+
+    Ordinary lessons must never contain citations.
+    """
+    schema["properties"].pop("grounding", None)
+    schema["required"] = [name for name in schema.get("required", []) if name != "grounding"]
+    defs = schema.get("$defs", {})
+    section = defs.get("LessonSection")
+    if section is not None:
+        section["properties"].pop("source_ids", None)
+        section["required"] = [n for n in section.get("required", []) if n != "source_ids"]
+    defs.pop("LessonGrounding", None)
+    defs.pop("SourceReference", None)
+    return schema
+
+
 def lesson_json_schema(lesson: LessonOutline) -> dict:
     """LessonContent schema with lesson_number and title pinned to the selected lesson."""
-    schema = strict_schema(LessonContent.model_json_schema())
+    schema = _without_source_fields(strict_schema(LessonContent.model_json_schema()))
     schema["properties"]["lesson_number"] = {
         "type": "integer",
         "enum": [lesson.lesson_number],

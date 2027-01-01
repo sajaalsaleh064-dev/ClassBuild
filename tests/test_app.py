@@ -17,7 +17,10 @@ from classbuild.services import (
     QuizGenerator,
     StructuredGenerationError,
 )
+from tests.embedding_fakes import FakeEncoder
 from tests.fixtures import QUIZ_CORRECT_ANSWERS, valid_lesson, valid_outline, valid_quiz
+from tests.grounding_fixtures import FakeChatClient, grounded_draft, grounded_outline_data
+from tests.pdf_fixtures import make_pdf, python_pdf
 
 APP_PATH = str(Path(__file__).resolve().parent.parent / "app.py")
 TIMEOUT = 30
@@ -64,6 +67,18 @@ class AppTestBase(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+        # ADDED (Stage 2): no model download and no real Groq client in the tests.
+        self.encoder = FakeEncoder()
+        self.groq = FakeChatClient()
+        for target, value in (
+            ("classbuild.rag.embeddings.load_model", lambda *args, **kwargs: self.encoder),
+            ("classbuild.services.grounded_lesson_generator.GroqClient", lambda: self.groq),
+            ("classbuild.services.lesson_chat.GroqClient", lambda: self.groq),
+        ):
+            patcher = mock.patch(target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     # ---- helpers --------------------------------------------------------- #
     def start(self):
         at = AppTest.from_file(APP_PATH, default_timeout=TIMEOUT)
@@ -72,10 +87,25 @@ class AppTestBase(unittest.TestCase):
         return at
 
     def submit(self, at, topic="Python Basics", difficulty="Beginner", lessons=3):
-        at.text_input[0].input(topic)
-        at.radio[0].set_value(difficulty)
-        at.slider[0].set_value(lessons)
+        # Widgets are found by label, because a loaded PDF adds its own widgets.
+        self.by_label(at.text_input, "Course topic").input(topic)
+        self.by_label(at.radio, "Difficulty").set_value(difficulty)
+        self.by_label(at.slider, "Number of lessons").set_value(lessons)
         self.button(at, "Generate Course").click()
+        at.run()
+        self.assertFalse(at.exception, at.exception)
+        return at
+
+    def by_label(self, widgets, label, index=0):
+        matches = [w for w in widgets if w.label == label]
+        self.assertGreater(len(matches), index, f"no widget '{label}'")
+        return matches[index]
+
+    def lesson_expanders(self, at):
+        return [e for e in at.expander if e.label.startswith("Lesson ")]
+
+    def upload(self, at, name="python.pdf", data=None):
+        at.file_uploader[0].set_value((name, python_pdf() if data is None else data, "application/pdf"))
         at.run()
         self.assertFalse(at.exception, at.exception)
         return at
@@ -119,7 +149,7 @@ class AppTestBase(unittest.TestCase):
 
     def all_text(self, at):
         parts = []
-        for kind in ("markdown", "success", "info", "warning", "error", "caption"):
+        for kind in ("markdown", "success", "info", "warning", "error", "caption", "text"):
             parts.extend(str(e.value) for e in getattr(at, kind))
         return "\n".join(parts)
 
@@ -137,11 +167,11 @@ class AppTests(AppTestBase):
         at = self.start()
         self.submit(at, lessons=4)
         self.assertEqual(self.outline_mock.call_count, 1)
-        self.assertEqual(len(at.expander), 4)
+        self.assertEqual(len(self.lesson_expanders(at)), 4)
         at.run()
         at.run()
         self.assertEqual(self.outline_mock.call_count, 1)
-        self.assertEqual(len(at.expander), 4)
+        self.assertEqual(len(self.lesson_expanders(at)), 4)
         self.assertIn("Python Basics", [h.value for h in at.header])
 
     def test_failure_clears_stale_outline(self):
@@ -153,7 +183,7 @@ class AppTests(AppTestBase):
         )
         self.submit(at, topic="Another topic")
         self.assertNotIn("course_outline", at.session_state)
-        self.assertEqual(len(at.expander), 0)
+        self.assertEqual(len(self.lesson_expanders(at)), 0)
         self.assertTrue(at.error)
 
     def test_lessons_generated_individually_and_cached(self):
@@ -297,6 +327,278 @@ class QuizAppTests(AppTestBase):
         self.assertIn(1, at.session_state["lesson_contents"])
         self.assertNotIn(1, at.session_state["quizzes"])
         self.assertTrue([b for b in at.button if b.label == "Generate Quiz"])
+
+
+# --------------------------------------------------------------------------- #
+# ADDED (Stage 2)
+# --------------------------------------------------------------------------- #
+def fake_grounded_course(self, config):
+    return validate_outline(grounded_outline_data())
+
+
+class PdfUploadAppTests(AppTestBase):
+    def test_upload_shows_summary_and_survives_reruns(self):
+        at = self.start()
+        self.upload(at)
+        self.assertIn("Extracted text from 2 of 2 page(s)", at.success[0].value)
+        labels = [m.label for m in at.metric]
+        self.assertEqual(labels, ["Pages", "Words", "Chunks"])
+        self.assertEqual(at.metric[0].value, "2")
+        self.assertIn("Chunk preview", [e.label for e in at.expander])
+        document = at.session_state["pdf_document"]
+        at.run()
+        self.assertIs(at.session_state["pdf_document"], document)
+        self.assertFalse(at.success)  # the "just processed" message is not repeated
+
+    def test_invalid_pdf_shows_error(self):
+        at = self.start()
+        self.upload(at, "scan.pdf", make_pdf([None]))
+        self.assertTrue(at.error)
+        self.assertIn("No text could be extracted", at.error[0].value)
+        self.assertNotIn("pdf_document", at.session_state)
+
+    def test_removing_pdf_clears_state(self):
+        at = self.start()
+        self.upload(at)
+        at.file_uploader[0].set_value(None)
+        at.run()
+        self.assertNotIn("pdf_document", at.session_state)
+        self.assertFalse(at.metric)
+
+    def test_course_form_still_works_with_pdf(self):
+        at = self.start()
+        self.upload(at)
+        self.submit(at)
+        self.assertEqual(len(self.lesson_expanders(at)), 3)
+        self.assertEqual(
+            at.session_state["course_material_fingerprint"], at.session_state["pdf_document"].fingerprint
+        )
+        self.assertIn("was generated while python.pdf was loaded", self.all_text(at))
+
+
+class PdfSearchAppTests(AppTestBase):
+    def search(self, at, query):
+        self.by_label(at.text_input, "Search the PDF by meaning").input(query)
+        self.button(at, "Search PDF").click()
+        at.run()
+        self.assertFalse(at.exception, at.exception)
+        return at
+
+    def test_search_shows_ranked_results(self):
+        at = self.start()
+        self.upload(at)
+        self.search(at, "What is the difference between lists and tuples?")
+        text = self.all_text(at)
+        self.assertIn("Top results", text)
+        self.assertIn("#1 · p1-c1 · page 1", text)
+        self.assertIn("#3", text)
+        self.assertIn("immutable", text)
+
+    def test_index_built_once(self):
+        at = self.start()
+        self.upload(at)
+        self.search(at, "lists and tuples")
+        chunks = at.session_state["pdf_document"].chunk_count
+        self.assertEqual(self.encoder.texts_encoded, chunks + 1)
+        self.search(at, "dynamic typing")
+        self.assertEqual(self.encoder.texts_encoded, chunks + 2)
+        at.run()
+        self.assertEqual(self.encoder.texts_encoded, chunks + 2)
+
+    def test_empty_query_warns(self):
+        at = self.start()
+        self.upload(at)
+        self.search(at, "   ")
+        self.assertTrue(at.warning)
+        self.assertEqual(self.encoder.texts_encoded, 0)
+
+    def test_new_pdf_clears_results(self):
+        at = self.start()
+        self.upload(at)
+        self.search(at, "lists and tuples")
+        self.upload(at, "other.pdf", make_pdf(["Cooking with an oven and a recipe."]))
+        self.assertNotIn("Top results", self.all_text(at))
+        self.assertNotIn("pdf_search_index", at.session_state)
+
+
+class GroundedLessonAppTests(AppTestBase):
+    def setUp(self):
+        super().setUp()
+        self.outline_mock.side_effect = fake_grounded_course
+
+    def prepare(self):
+        at = self.start()
+        self.upload(at)
+        self.submit(at, lessons=2)
+        self.by_label(at.checkbox, "Use Uploaded PDF as Reference").check()
+        at.run()
+        return at
+
+    def test_checkbox_only_with_pdf_and_off_by_default(self):
+        at = self.start()
+        self.submit(at)
+        self.assertFalse([c for c in at.checkbox if c.label == "Use Uploaded PDF as Reference"])
+        self.upload(at)
+        box = self.by_label(at.checkbox, "Use Uploaded PDF as Reference")
+        self.assertFalse(box.value)
+
+    def test_unchecked_uses_ordinary_generator(self):
+        at = self.start()
+        self.upload(at)
+        self.submit(at)
+        self.lesson_button(at).click()
+        at.run()
+        self.assertEqual(self.lesson_mock.call_count, 1)
+        self.assertFalse(at.session_state["lesson_contents"][1].is_grounded)
+        self.assertEqual(self.groq.calls, [])
+
+    def test_grounded_lesson_shows_citations(self):
+        at = self.prepare()
+        self.groq.responses.append(grounded_draft([["p1-c1"], ["p1-c1"]]))
+        self.lesson_button(at, 0).click()
+        at.run()
+        self.assertFalse(at.exception, at.exception)
+        content = at.session_state["lesson_contents"][1]
+        self.assertTrue(content.is_grounded)
+        self.assertEqual(self.lesson_mock.call_count, 0)
+        text = self.all_text(at)
+        self.assertIn("Based on python.pdf · cited page(s): 1", text)
+        self.assertIn("Sources: p1-c1 (p. 1)", text)
+        self.by_label(at.checkbox, "Show passage text").check()
+        at.run()
+        self.assertIn("immutable", self.all_text(at))
+
+    def test_low_evidence_offers_lesson_without_pdf(self):
+        at = self.prepare()
+        # Lesson 2 (Kubernetes Pods) is not in the Python PDF.
+        self.lesson_button(at, 1).click()
+        at.run()
+        self.assertEqual(self.groq.calls, [])
+        self.assertIn("Kubernetes Pods", self.all_text(at))
+        self.button(at, "Generate Without PDF").click()
+        at.run()
+        self.assertEqual(self.lesson_mock.call_count, 1)
+        content = at.session_state["lesson_contents"][2]
+        self.assertFalse(content.is_grounded)
+        self.assertFalse([b for b in at.button if b.label == "Generate Without PDF"])
+
+    def test_replacing_pdf_removes_grounded_lessons(self):
+        at = self.prepare()
+        self.groq.responses.append(grounded_draft([["p1-c1"], ["p1-c1"]]))
+        self.lesson_button(at, 0).click()
+        at.run()
+        self.assertIn(1, at.session_state["lesson_contents"])
+        self.upload(at, "other.pdf", make_pdf(["Cooking with an oven and a recipe."]))
+        self.assertNotIn(1, at.session_state["lesson_contents"])
+        self.assertIn("were removed because their PDF is no longer loaded", self.all_text(at))
+
+
+class LessonChatAppTests(AppTestBase):
+    def setUp(self):
+        super().setUp()
+        self.outline_mock.side_effect = fake_grounded_course
+
+    def lesson_with_chat(self, with_pdf=False):
+        at = self.start()
+        if with_pdf:
+            self.upload(at)
+        self.submit(at, lessons=2)
+        self.lesson_button(at, 0).click()
+        at.run()
+        self.assertFalse(at.exception, at.exception)
+        return at
+
+    def ask(self, at, question, index=0):
+        at.chat_input[index].set_value(question)
+        at.run()
+        self.assertFalse(at.exception, at.exception)
+        return at
+
+    def chats(self, at):
+        return at.session_state["lesson_chats"] if "lesson_chats" in at.session_state else {}
+
+    def test_chat_only_after_lesson(self):
+        at = self.start()
+        self.submit(at, lessons=2)
+        self.assertEqual(len(at.chat_input), 0)
+        self.lesson_button(at).click()
+        at.run()
+        self.assertEqual(len(at.chat_input), 1)
+
+    def test_lesson_mode_answer_and_history(self):
+        at = self.lesson_with_chat()
+        self.groq.responses += ["A list is mutable.", "A tuple is immutable."]
+        self.ask(at, "What is a list?")
+        self.assertEqual([m.markdown[0].value for m in at.chat_message if m.name == "assistant"],
+                         ["A list is mutable."])
+        self.ask(at, "And a tuple?")
+        self.assertEqual(len(at.chat_message), 4)
+        messages = self.groq.calls[1]["messages"]
+        self.assertEqual([m["role"] for m in messages], ["system", "user", "assistant", "user"])
+        self.assertEqual(messages[1]["content"], "What is a list?")
+        (history,) = self.chats(at).values()
+        self.assertEqual(len(history), 4)
+
+    def test_failed_answer_keeps_history_clean(self):
+        at = self.lesson_with_chat()
+        self.groq.responses.append(StructuredGenerationError("The AI failed."))
+        self.ask(at, "What is a list?")
+        self.assertTrue(at.error)
+        self.assertEqual(sum(len(v) for v in self.chats(at).values()), 0)
+        self.assertEqual(len(at.chat_message), 0)
+
+    def test_clear_chat(self):
+        at = self.lesson_with_chat()
+        self.groq.responses.append("Answer.")
+        self.ask(at, "Question?")
+        self.button(at, "Clear Chat").click()
+        at.run()
+        self.assertEqual(len(at.chat_message), 0)
+        self.assertFalse([b for b in at.button if b.label == "Clear Chat"])
+
+    def test_pdf_mode_answer_with_page_citation(self):
+        at = self.lesson_with_chat(with_pdf=True)
+        self.by_label(at.toggle, "Answer from the uploaded PDF").set_value(True)
+        at.run()
+        self.groq.responses.append({
+            "evidence_sufficient": True,
+            "answer": "A tuple is immutable [p1-c1].",
+            "source_ids": ["p1-c1"],
+        })
+        self.ask(at, "What is the difference between lists and tuples?")
+        text = self.all_text(at)
+        self.assertIn("A tuple is immutable [p. 1].", text)
+        self.assertIn("Sources: page 1 (p1-c1, python.pdf)", text)
+        keys = list(self.chats(at))
+        self.assertEqual(len(keys), 1)
+        self.assertTrue(keys[0].is_pdf)
+
+    def test_pdf_mode_insufficient_evidence(self):
+        at = self.lesson_with_chat(with_pdf=True)
+        self.by_label(at.toggle, "Answer from the uploaded PDF").set_value(True)
+        at.run()
+        self.ask(at, "How do Kubernetes pods work?")
+        self.assertEqual(self.groq.calls, [])
+        self.assertIn("couldn't find enough relevant information", self.all_text(at))
+
+    def test_modes_have_separate_threads(self):
+        at = self.lesson_with_chat(with_pdf=True)
+        self.groq.responses.append("Lesson answer.")
+        self.ask(at, "What is a list?")
+        self.assertEqual(len(at.chat_message), 2)
+        self.by_label(at.toggle, "Answer from the uploaded PDF").set_value(True)
+        at.run()
+        self.assertEqual(len(at.chat_message), 0)
+        self.by_label(at.toggle, "Answer from the uploaded PDF").set_value(False)
+        at.run()
+        self.assertEqual(len(at.chat_message), 2)
+
+    def test_new_course_clears_chats(self):
+        at = self.lesson_with_chat()
+        self.groq.responses.append("Answer.")
+        self.ask(at, "Question?")
+        self.submit(at, topic="New topic", lessons=2)
+        self.assertEqual(len(self.chats(at)), 0)
 
 
 if __name__ == "__main__":
